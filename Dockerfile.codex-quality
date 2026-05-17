@@ -1,0 +1,22 @@
+# syntax=docker/dockerfile:1
+
+FROM mcr.microsoft.com/dotnet/sdk:9.0 AS build
+
+WORKDIR /src
+COPY . .
+
+RUN dotnet publish Jellyfin.Server/Jellyfin.Server.csproj \
+    --configuration Release \
+    --runtime linux-x64 \
+    --self-contained true \
+    --output /out \
+    -p:DebugType=none \
+    -p:PublishSingleFile=false \
+    --nologo
+
+FROM jellyfin/jellyfin:10.11.8
+
+LABEL org.opencontainers.image.title="Jellyfin 10.11.8 with per-request quality transcoding"
+LABEL org.opencontainers.image.description="Jellyfin 10.11.8 patched to accept qualityCrf and qualityPreset stream options for CPU x264/x265 transcodes."
+
+COPY --from=build /out/ /jellyfin/

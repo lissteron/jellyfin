@@ -1646,10 +1646,35 @@ namespace MediaBrowser.Controller.MediaEncoding
             return FormattableString.Invariant($" -b:v {bitrate} -maxrate {bitrate} -bufsize {bufsize}");
         }
 
-        private string GetEncoderParam(EncoderPreset? preset, EncoderPreset defaultPreset, EncodingOptions encodingOptions, string videoEncoder, bool isLibX265)
+        private static int? GetRequestedQualityCrf(EncodingJobInfo state)
+        {
+            var value = state.BaseRequest.GetOption("qualityCrf");
+            if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var crf)
+                && crf >= 0
+                && crf <= 51)
+            {
+                return crf;
+            }
+
+            return null;
+        }
+
+        private static EncoderPreset? GetRequestedQualityPreset(EncodingJobInfo state)
+        {
+            var value = state.BaseRequest.GetOption("qualityPreset");
+            if (Enum.TryParse<EncoderPreset>(value, true, out var preset)
+                && Enum.IsDefined(typeof(EncoderPreset), preset))
+            {
+                return preset;
+            }
+
+            return null;
+        }
+
+        private string GetEncoderParam(EncodingJobInfo state, EncoderPreset? preset, EncoderPreset defaultPreset, EncodingOptions encodingOptions, string videoEncoder, bool isLibX265)
         {
             var param = string.Empty;
-            var encoderPreset = preset ?? defaultPreset;
+            var encoderPreset = GetRequestedQualityPreset(state) ?? preset ?? defaultPreset;
             if (string.Equals(videoEncoder, "libx264", StringComparison.OrdinalIgnoreCase) || isLibX265)
             {
                 var presetString = encoderPreset switch
@@ -1660,10 +1685,11 @@ namespace MediaBrowser.Controller.MediaEncoding
 
                 param += " -preset " + presetString;
 
-                int encodeCrf = encodingOptions.H264Crf;
+                var requestedQualityCrf = GetRequestedQualityCrf(state);
+                int encodeCrf = requestedQualityCrf ?? encodingOptions.H264Crf;
                 if (isLibX265)
                 {
-                    encodeCrf = encodingOptions.H265Crf;
+                    encodeCrf = requestedQualityCrf ?? encodingOptions.H265Crf;
                 }
 
                 if (encodeCrf >= 0 && encodeCrf <= 51)
@@ -2084,7 +2110,7 @@ namespace MediaBrowser.Controller.MediaEncoding
             var isLibX265 = string.Equals(videoEncoder, "libx265", StringComparison.OrdinalIgnoreCase);
             var encodingPreset = encodingOptions.EncoderPreset;
 
-            param += GetEncoderParam(encodingPreset, defaultPreset, encodingOptions, videoEncoder, isLibX265);
+            param += GetEncoderParam(state, encodingPreset, defaultPreset, encodingOptions, videoEncoder, isLibX265);
             param += GetVideoBitrateParam(state, videoEncoder);
 
             var framerate = GetFramerateParam(state);
