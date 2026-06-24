@@ -14,9 +14,9 @@ RUN dotnet publish Jellyfin.Server/Jellyfin.Server.csproj \
     -p:PublishSingleFile=false \
     --nologo
 
-FROM jellyfin/jellyfin:10.11.8
+FROM jellyfin/jellyfin:10.11.11
 
-LABEL org.opencontainers.image.title="Jellyfin 10.11.8 with per-request quality transcoding"
-LABEL org.opencontainers.image.description="Jellyfin 10.11.8 patched to accept qualityCrf and qualityPreset stream options for CPU x264/x265 transcodes."
+LABEL org.opencontainers.image.title="Jellyfin 10.11.11 with AFinity download patches"
+LABEL org.opencontainers.image.description="Jellyfin 10.11.11 patched for per-request HEVC quality options and prepared resumable transcode downloads."
 
 COPY --from=build /out/ /jellyfin/

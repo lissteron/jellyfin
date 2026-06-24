@@ -2,14 +2,20 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Api.Attributes;
 using Jellyfin.Api.Extensions;
 using Jellyfin.Api.Helpers;
 using Jellyfin.Api.ModelBinders;
+using Jellyfin.Api.Models;
 using Jellyfin.Extensions;
 using MediaBrowser.Common.Api;
 using MediaBrowser.Common.Configuration;
@@ -29,6 +35,7 @@ using MediaBrowser.Model.Querying;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Primitives;
 
 namespace Jellyfin.Api.Controllers;
 
@@ -37,6 +44,23 @@ namespace Jellyfin.Api.Controllers;
 /// </summary>
 public class VideosController : BaseJellyfinApiController
 {
+    private const string PreparedDownloadsFolderName = "prepared-downloads";
+    private const string PreparedManifestFileName = "manifest.json";
+    private const string PreparedDefaultDeviceId = "prepared-download";
+    private const string PreparedStatusPreparing = "Preparing";
+    private const string PreparedStatusReady = "Ready";
+    private const string PreparedStatusFailed = "Failed";
+
+    private static readonly TimeSpan PreparedReadyTtl = TimeSpan.FromHours(24);
+    private static readonly TimeSpan PreparedFailedTtl = TimeSpan.FromHours(2);
+    private static readonly object PreparedDownloadSyncRoot = new();
+    private static readonly Dictionary<string, Task> PreparedDownloadTasks = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly JsonSerializerOptions PreparedManifestJsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        Converters = { new JsonStringEnumConverter() },
+        WriteIndented = true
+    };
+
     private readonly ILibraryManager _libraryManager;
     private readonly IUserManager _userManager;
     private readonly IDtoService _dtoService;
@@ -250,6 +274,205 @@ public class VideosController : BaseJellyfinApiController
         primaryVersion.LinkedAlternateVersions = alternateVersionsOfPrimary.ToArray();
         await primaryVersion.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, CancellationToken.None).ConfigureAwait(false);
         return NoContent();
+    }
+
+    /// <summary>
+    /// Prepares a stable transcoded file for resumable video download.
+    /// </summary>
+    /// <param name="itemId">The item id.</param>
+    /// <response code="200">Prepared download status returned.</response>
+    /// <response code="202">Prepared download is being created.</response>
+    /// <returns>The prepared download status.</returns>
+    [HttpPost("{itemId}/PreparedDownload")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status202Accepted)]
+    public async Task<ActionResult<PreparedVideoDownloadInfoDto>> PrepareVideoDownload([FromRoute, Required] Guid itemId)
+    {
+        await CleanupPreparedVideoDownloadsAsync(DateTime.UtcNow).ConfigureAwait(false);
+
+        var userId = User.GetUserId();
+        var artifactId = BuildPreparedArtifactId(itemId, userId, Request.Query);
+        var artifactDirectory = GetPreparedArtifactDirectory(artifactId);
+        var manifestPath = Path.Combine(artifactDirectory, PreparedManifestFileName);
+
+        var manifest = await ReadPreparedManifestAsync(manifestPath).ConfigureAwait(false);
+        if (manifest is not null && (!manifest.ItemId.Equals(itemId) || !manifest.UserId.Equals(userId)))
+        {
+            return NotFound();
+        }
+
+        if (manifest is not null && string.Equals(manifest.Status, PreparedStatusReady, StringComparison.OrdinalIgnoreCase))
+        {
+            if (System.IO.File.Exists(manifest.OutputPath))
+            {
+                await TouchPreparedManifestAsync(manifest).ConfigureAwait(false);
+                return ToPreparedDownloadDto(manifest);
+            }
+
+            DeletePreparedArtifactDirectory(artifactDirectory);
+            manifest = null;
+        }
+
+        if (manifest is not null && string.Equals(manifest.Status, PreparedStatusPreparing, StringComparison.OrdinalIgnoreCase))
+        {
+            if (IsPreparedTaskActive(artifactId))
+            {
+                return Accepted(ToPreparedDownloadDto(manifest));
+            }
+
+            DeletePreparedArtifactDirectory(artifactDirectory);
+            manifest = null;
+        }
+
+        if (manifest is not null && string.Equals(manifest.Status, PreparedStatusFailed, StringComparison.OrdinalIgnoreCase))
+        {
+            DeletePreparedArtifactDirectory(artifactDirectory);
+            manifest = null;
+        }
+
+        Directory.CreateDirectory(artifactDirectory);
+
+        var streamingRequest = BuildPreparedVideoRequest(itemId, artifactId);
+        var state = await StreamingHelpers.GetStreamingState(
+                streamingRequest,
+                HttpContext,
+                _mediaSourceManager,
+                _userManager,
+                _libraryManager,
+                _serverConfigurationManager,
+                _mediaEncoder,
+                _encodingHelper,
+                _transcodeManager,
+                _transcodingJobType,
+                HttpContext.RequestAborted)
+            .ConfigureAwait(false);
+
+        var outputPath = Path.Combine(artifactDirectory, "media." + state.OutputContainer);
+        state.OutputFilePath = outputPath;
+
+        manifest = new PreparedVideoDownloadManifest
+        {
+            ArtifactId = artifactId,
+            ItemId = itemId,
+            UserId = userId,
+            Status = PreparedStatusPreparing,
+            OutputPath = outputPath,
+            ContentType = state.GetMimeType(outputPath),
+            CreatedAtUtc = DateTime.UtcNow,
+            LastAccessUtc = DateTime.UtcNow,
+            ExpiresAtUtc = DateTime.UtcNow.Add(PreparedReadyTtl),
+            StatusUrl = GetPreparedStatusUrl(itemId, artifactId),
+            DownloadUrl = GetPreparedFileUrl(itemId, artifactId)
+        };
+
+        try
+        {
+            await WritePreparedManifestAsync(manifest).ConfigureAwait(false);
+            StartPreparedVideoDownloadTask(artifactId, manifest, state);
+        }
+        catch
+        {
+            state.Dispose();
+            throw;
+        }
+
+        return Accepted(ToPreparedDownloadDto(manifest));
+    }
+
+    /// <summary>
+    /// Gets prepared video download status.
+    /// </summary>
+    /// <param name="itemId">The item id.</param>
+    /// <param name="artifactId">The prepared artifact id.</param>
+    /// <response code="200">Prepared download status returned.</response>
+    /// <response code="404">Prepared download not found.</response>
+    /// <returns>The prepared download status.</returns>
+    [HttpGet("{itemId}/PreparedDownload/{artifactId}")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<ActionResult<PreparedVideoDownloadInfoDto>> GetPreparedVideoDownloadStatus(
+        [FromRoute, Required] Guid itemId,
+        [FromRoute, Required] string artifactId)
+    {
+        if (!IsValidPreparedArtifactId(artifactId))
+        {
+            return NotFound();
+        }
+
+        await CleanupPreparedVideoDownloadsAsync(DateTime.UtcNow).ConfigureAwait(false);
+
+        var manifest = await ReadPreparedManifestAsync(GetPreparedManifestPath(artifactId)).ConfigureAwait(false);
+        if (manifest is null || !manifest.ItemId.Equals(itemId) || !manifest.UserId.Equals(User.GetUserId()))
+        {
+            return NotFound();
+        }
+
+        if (string.Equals(manifest.Status, PreparedStatusPreparing, StringComparison.OrdinalIgnoreCase)
+            && !IsPreparedTaskActive(artifactId))
+        {
+            var now = DateTime.UtcNow;
+            manifest.Status = PreparedStatusFailed;
+            manifest.Error = "Prepared download was interrupted before completion.";
+            manifest.Length = null;
+            manifest.LastAccessUtc = now;
+            manifest.ExpiresAtUtc = now.Add(PreparedFailedTtl);
+            await WritePreparedManifestAsync(manifest).ConfigureAwait(false);
+            return ToPreparedDownloadDto(manifest);
+        }
+
+        await TouchPreparedManifestAsync(manifest).ConfigureAwait(false);
+        return ToPreparedDownloadDto(manifest);
+    }
+
+    /// <summary>
+    /// Gets a prepared video download file.
+    /// </summary>
+    /// <param name="itemId">The item id.</param>
+    /// <param name="artifactId">The prepared artifact id.</param>
+    /// <response code="200">Prepared video file returned.</response>
+    /// <response code="404">Prepared video file not found.</response>
+    /// <response code="409">Prepared video file is not ready.</response>
+    /// <returns>A <see cref="FileResult"/> containing the prepared video file.</returns>
+    [HttpGet("{itemId}/PreparedDownload/{artifactId}/File")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    [ProducesVideoFile]
+    public async Task<ActionResult> GetPreparedVideoDownloadFile(
+        [FromRoute, Required] Guid itemId,
+        [FromRoute, Required] string artifactId)
+    {
+        if (!IsValidPreparedArtifactId(artifactId))
+        {
+            return NotFound();
+        }
+
+        var manifest = await ReadPreparedManifestAsync(GetPreparedManifestPath(artifactId)).ConfigureAwait(false);
+        if (manifest is null || !manifest.ItemId.Equals(itemId) || !manifest.UserId.Equals(User.GetUserId()))
+        {
+            return NotFound();
+        }
+
+        if (!string.Equals(manifest.Status, PreparedStatusReady, StringComparison.OrdinalIgnoreCase))
+        {
+            return Conflict(ToPreparedDownloadDto(manifest));
+        }
+
+        if (!System.IO.File.Exists(manifest.OutputPath))
+        {
+            return NotFound();
+        }
+
+        await TouchPreparedManifestAsync(manifest).ConfigureAwait(false);
+
+        return new PhysicalFileResult(manifest.OutputPath, manifest.ContentType)
+        {
+            EnableRangeProcessing = true,
+            FileDownloadName = Path.GetFileName(manifest.OutputPath)
+        };
     }
 
     /// <summary>
@@ -661,5 +884,474 @@ public class VideosController : BaseJellyfinApiController
             context,
             streamOptions,
             enableAudioVbrEncoding);
+    }
+
+    private VideoRequestDto BuildPreparedVideoRequest(Guid itemId, string artifactId)
+    {
+        return new VideoRequestDto
+        {
+            Id = itemId,
+            Container = GetQueryString("container") ?? "mp4",
+            Static = false,
+            Params = GetQueryString("params"),
+            Tag = GetQueryString("tag"),
+            PlaySessionId = "prepared-" + artifactId,
+            SegmentContainer = GetQueryString("segmentContainer"),
+            SegmentLength = GetQueryInt("segmentLength"),
+            MinSegments = GetQueryInt("minSegments"),
+            MediaSourceId = GetQueryString("mediaSourceId"),
+            DeviceId = GetQueryString("deviceId") ?? User.GetDeviceId() ?? PreparedDefaultDeviceId,
+            AudioCodec = GetQueryString("audioCodec"),
+            EnableAutoStreamCopy = GetQueryBool("enableAutoStreamCopy") ?? true,
+            AllowAudioStreamCopy = GetQueryBool("allowAudioStreamCopy") ?? true,
+            AllowVideoStreamCopy = GetQueryBool("allowVideoStreamCopy") ?? true,
+            BreakOnNonKeyFrames = GetQueryBool("breakOnNonKeyFrames") ?? false,
+            AudioSampleRate = GetQueryInt("audioSampleRate"),
+            MaxAudioChannels = GetQueryInt("maxAudioChannels"),
+            AudioBitRate = GetQueryInt("audioBitRate"),
+            MaxAudioBitDepth = GetQueryInt("maxAudioBitDepth"),
+            AudioChannels = GetQueryInt("audioChannels"),
+            Profile = GetQueryString("profile"),
+            Level = GetQueryString("level"),
+            Framerate = GetQueryFloat("framerate"),
+            MaxFramerate = GetQueryFloat("maxFramerate"),
+            CopyTimestamps = GetQueryBool("copyTimestamps") ?? false,
+            StartTimeTicks = GetQueryLong("startTimeTicks"),
+            Width = GetQueryInt("width"),
+            Height = GetQueryInt("height"),
+            MaxWidth = GetQueryInt("maxWidth"),
+            MaxHeight = GetQueryInt("maxHeight"),
+            VideoBitRate = GetQueryInt("videoBitRate"),
+            SubtitleStreamIndex = GetQueryInt("subtitleStreamIndex"),
+            SubtitleMethod = GetQueryEnum<SubtitleDeliveryMethod>("subtitleMethod") ?? SubtitleDeliveryMethod.Encode,
+            MaxRefFrames = GetQueryInt("maxRefFrames"),
+            MaxVideoBitDepth = GetQueryInt("maxVideoBitDepth"),
+            RequireAvc = GetQueryBool("requireAvc") ?? false,
+            DeInterlace = GetQueryBool("deInterlace") ?? false,
+            RequireNonAnamorphic = GetQueryBool("requireNonAnamorphic") ?? false,
+            TranscodingMaxAudioChannels = GetQueryInt("transcodingMaxAudioChannels"),
+            CpuCoreLimit = GetQueryInt("cpuCoreLimit"),
+            LiveStreamId = GetQueryString("liveStreamId"),
+            EnableMpegtsM2TsMode = GetQueryBool("enableMpegtsM2TsMode") ?? false,
+            VideoCodec = GetQueryString("videoCodec"),
+            SubtitleCodec = GetQueryString("subtitleCodec"),
+            TranscodeReasons = GetQueryString("transcodeReasons"),
+            AudioStreamIndex = GetQueryInt("audioStreamIndex"),
+            VideoStreamIndex = GetQueryInt("videoStreamIndex"),
+            Context = GetQueryEnum<EncodingContext>("context") ?? EncodingContext.Streaming,
+            StreamOptions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+            EnableAudioVbrEncoding = GetQueryBool("enableAudioVbrEncoding") ?? true
+        };
+    }
+
+    private void StartPreparedVideoDownloadTask(string artifactId, PreparedVideoDownloadManifest manifest, StreamState state)
+    {
+        lock (PreparedDownloadSyncRoot)
+        {
+            if (PreparedDownloadTasks.ContainsKey(artifactId))
+            {
+                state.Dispose();
+                return;
+            }
+
+            var task = Task.Run(() => PrepareVideoDownloadFileAsync(manifest, state));
+            PreparedDownloadTasks[artifactId] = task;
+            _ = task.ContinueWith(
+                _ =>
+                {
+                    lock (PreparedDownloadSyncRoot)
+                    {
+                        PreparedDownloadTasks.Remove(artifactId);
+                    }
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+    }
+
+    private async Task PrepareVideoDownloadFileAsync(PreparedVideoDownloadManifest manifest, StreamState state)
+    {
+        using var cancellationTokenSource = new CancellationTokenSource();
+        try
+        {
+            var outputDirectory = Path.GetDirectoryName(manifest.OutputPath);
+            if (outputDirectory is not null)
+            {
+                Directory.CreateDirectory(outputDirectory);
+            }
+
+            if (System.IO.File.Exists(manifest.OutputPath))
+            {
+                System.IO.File.Delete(manifest.OutputPath);
+            }
+
+            var encodingOptions = _serverConfigurationManager.GetEncodingOptions();
+            var ffmpegCommandLineArguments = _encodingHelper.GetProgressiveVideoFullCommandLine(state, encodingOptions, EncoderPreset.superfast);
+
+            using (await _transcodeManager.LockAsync(manifest.OutputPath, cancellationTokenSource.Token).ConfigureAwait(false))
+            {
+                var job = await _transcodeManager.StartFfMpeg(
+                        state,
+                        manifest.OutputPath,
+                        ffmpegCommandLineArguments,
+                        manifest.UserId,
+                        _transcodingJobType,
+                        cancellationTokenSource)
+                    .ConfigureAwait(false);
+
+                while (!job.HasExited)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(1), cancellationTokenSource.Token).ConfigureAwait(false);
+                }
+
+                if (job.ExitCode != 0)
+                {
+                    throw new InvalidOperationException(string.Format(CultureInfo.InvariantCulture, "FFmpeg exited with code {0}", job.ExitCode));
+                }
+            }
+
+            var fileInfo = new FileInfo(manifest.OutputPath);
+            if (!fileInfo.Exists || fileInfo.Length <= 0)
+            {
+                throw new FileNotFoundException("Prepared video file was not created.", manifest.OutputPath);
+            }
+
+            var now = DateTime.UtcNow;
+            manifest.Status = PreparedStatusReady;
+            manifest.Length = fileInfo.Length;
+            manifest.Error = null;
+            manifest.LastAccessUtc = now;
+            manifest.ExpiresAtUtc = now.Add(PreparedReadyTtl);
+            System.IO.File.SetLastWriteTimeUtc(manifest.OutputPath, now);
+            await WritePreparedManifestAsync(manifest).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            if (System.IO.File.Exists(manifest.OutputPath))
+            {
+                System.IO.File.Delete(manifest.OutputPath);
+            }
+
+            var now = DateTime.UtcNow;
+            manifest.Status = PreparedStatusFailed;
+            manifest.Length = null;
+            manifest.Error = ex.Message;
+            manifest.LastAccessUtc = now;
+            manifest.ExpiresAtUtc = now.Add(PreparedFailedTtl);
+            await WritePreparedManifestAsync(manifest).ConfigureAwait(false);
+        }
+        finally
+        {
+            await _transcodeManager.KillTranscodingJobs(state.Request.DeviceId, state.Request.PlaySessionId, _ => false).ConfigureAwait(false);
+            state.Dispose();
+        }
+    }
+
+    private async Task CleanupPreparedVideoDownloadsAsync(DateTime now)
+    {
+        var root = GetPreparedDownloadsRoot();
+        if (!Directory.Exists(root))
+        {
+            return;
+        }
+
+        foreach (var directory in Directory.EnumerateDirectories(root))
+        {
+            var artifactId = Path.GetFileName(directory);
+            if (string.IsNullOrWhiteSpace(artifactId))
+            {
+                continue;
+            }
+
+            if (IsPreparedTaskActive(artifactId))
+            {
+                continue;
+            }
+
+            var manifest = await ReadPreparedManifestAsync(Path.Combine(directory, PreparedManifestFileName)).ConfigureAwait(false);
+            if (manifest is null)
+            {
+                if (Directory.GetLastWriteTimeUtc(directory) < now.Subtract(PreparedFailedTtl))
+                {
+                    DeletePreparedArtifactDirectory(directory);
+                }
+
+                continue;
+            }
+
+            if (manifest.ExpiresAtUtc <= now
+                || (string.Equals(manifest.Status, PreparedStatusReady, StringComparison.OrdinalIgnoreCase) && !System.IO.File.Exists(manifest.OutputPath)))
+            {
+                DeletePreparedArtifactDirectory(directory);
+            }
+        }
+    }
+
+    private PreparedVideoDownloadInfoDto ToPreparedDownloadDto(PreparedVideoDownloadManifest manifest)
+    {
+        var length = manifest.Length;
+        if (string.Equals(manifest.Status, PreparedStatusReady, StringComparison.OrdinalIgnoreCase) && System.IO.File.Exists(manifest.OutputPath))
+        {
+            length = new FileInfo(manifest.OutputPath).Length;
+        }
+
+        return new PreparedVideoDownloadInfoDto
+        {
+            ArtifactId = manifest.ArtifactId,
+            Status = manifest.Status,
+            StatusUrl = manifest.StatusUrl,
+            DownloadUrl = string.Equals(manifest.Status, PreparedStatusReady, StringComparison.OrdinalIgnoreCase) ? manifest.DownloadUrl : null,
+            ContentType = manifest.ContentType,
+            Length = length,
+            Error = manifest.Error,
+            CreatedAtUtc = manifest.CreatedAtUtc,
+            LastAccessUtc = manifest.LastAccessUtc,
+            ExpiresAtUtc = manifest.ExpiresAtUtc
+        };
+    }
+
+    private static bool IsPreparedTaskActive(string artifactId)
+    {
+        lock (PreparedDownloadSyncRoot)
+        {
+            return PreparedDownloadTasks.ContainsKey(artifactId);
+        }
+    }
+
+    private async Task TouchPreparedManifestAsync(PreparedVideoDownloadManifest manifest)
+    {
+        var now = DateTime.UtcNow;
+        manifest.LastAccessUtc = now;
+        manifest.ExpiresAtUtc = now.Add(string.Equals(manifest.Status, PreparedStatusFailed, StringComparison.OrdinalIgnoreCase) ? PreparedFailedTtl : PreparedReadyTtl);
+
+        if (string.Equals(manifest.Status, PreparedStatusReady, StringComparison.OrdinalIgnoreCase) && System.IO.File.Exists(manifest.OutputPath))
+        {
+            System.IO.File.SetLastWriteTimeUtc(manifest.OutputPath, now);
+            manifest.Length = new FileInfo(manifest.OutputPath).Length;
+        }
+
+        await WritePreparedManifestAsync(manifest).ConfigureAwait(false);
+    }
+
+    private async Task<PreparedVideoDownloadManifest?> ReadPreparedManifestAsync(string manifestPath)
+    {
+        if (!System.IO.File.Exists(manifestPath))
+        {
+            return null;
+        }
+
+        try
+        {
+            await using var stream = new FileStream(manifestPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            return await JsonSerializer.DeserializeAsync<PreparedVideoDownloadManifest>(stream, PreparedManifestJsonOptions).ConfigureAwait(false);
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private async Task WritePreparedManifestAsync(PreparedVideoDownloadManifest manifest)
+    {
+        var manifestPath = GetPreparedManifestPath(manifest.ArtifactId);
+        Directory.CreateDirectory(Path.GetDirectoryName(manifestPath)!);
+        await using var stream = new FileStream(manifestPath, FileMode.Create, FileAccess.Write, FileShare.Read);
+        await JsonSerializer.SerializeAsync(stream, manifest, PreparedManifestJsonOptions).ConfigureAwait(false);
+    }
+
+    private string GetPreparedStatusUrl(Guid itemId, string artifactId)
+        => Url.Action(nameof(GetPreparedVideoDownloadStatus), null, new { itemId, artifactId }, Request.Scheme)
+           ?? $"{Request.PathBase}/Videos/{itemId:D}/PreparedDownload/{artifactId}";
+
+    private string GetPreparedFileUrl(Guid itemId, string artifactId)
+        => Url.Action(nameof(GetPreparedVideoDownloadFile), null, new { itemId, artifactId }, Request.Scheme)
+           ?? $"{Request.PathBase}/Videos/{itemId:D}/PreparedDownload/{artifactId}/File";
+
+    private string GetPreparedManifestPath(string artifactId)
+        => Path.Combine(GetPreparedArtifactDirectory(artifactId), PreparedManifestFileName);
+
+    private string GetPreparedArtifactDirectory(string artifactId)
+        => Path.Combine(GetPreparedDownloadsRoot(), artifactId);
+
+    private string GetPreparedDownloadsRoot()
+        => Path.Combine(_serverConfigurationManager.GetTranscodePath(), PreparedDownloadsFolderName);
+
+    private static string BuildPreparedArtifactId(Guid itemId, Guid userId, IQueryCollection query)
+    {
+        var normalized = new StringBuilder();
+        normalized.Append(itemId.ToString("N", CultureInfo.InvariantCulture));
+        normalized.Append('|');
+        normalized.Append(userId.ToString("N", CultureInfo.InvariantCulture));
+
+        foreach (var parameter in query.OrderBy(i => i.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            if (IsIgnoredPreparedArtifactQueryKey(parameter.Key))
+            {
+                continue;
+            }
+
+            foreach (var value in parameter.Value.OrderBy(i => i, StringComparer.Ordinal))
+            {
+                normalized.Append('|');
+                normalized.Append(parameter.Key.ToLowerInvariant());
+                normalized.Append('=');
+                normalized.Append(value);
+            }
+        }
+
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(normalized.ToString()));
+        return "pd" + Convert.ToHexString(hash, 0, 16).ToLowerInvariant();
+    }
+
+    private static bool IsIgnoredPreparedArtifactQueryKey(string key)
+        => string.Equals(key, "api_key", StringComparison.OrdinalIgnoreCase)
+           || string.Equals(key, "apiKey", StringComparison.OrdinalIgnoreCase)
+           || string.Equals(key, "X-Emby-Token", StringComparison.OrdinalIgnoreCase)
+           || string.Equals(key, "X-Emby-Authorization", StringComparison.OrdinalIgnoreCase)
+           || string.Equals(key, "playSessionId", StringComparison.OrdinalIgnoreCase)
+           || string.Equals(key, "deviceId", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsValidPreparedArtifactId(string artifactId)
+    {
+        if (artifactId.Length != 34 || !artifactId.StartsWith("pd", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        for (var i = 2; i < artifactId.Length; i++)
+        {
+            var c = artifactId[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static void DeletePreparedArtifactDirectory(string directory)
+    {
+        try
+        {
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, true);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private string? GetQueryString(string name)
+    {
+        return TryGetQueryValue(Request.Query, name, out var value)
+            ? value
+            : null;
+    }
+
+    private int? GetQueryInt(string name)
+    {
+        return TryGetQueryValue(Request.Query, name, out var value)
+            && int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+                ? parsed
+                : null;
+    }
+
+    private long? GetQueryLong(string name)
+    {
+        return TryGetQueryValue(Request.Query, name, out var value)
+            && long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+                ? parsed
+                : null;
+    }
+
+    private float? GetQueryFloat(string name)
+    {
+        return TryGetQueryValue(Request.Query, name, out var value)
+            && float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed)
+                ? parsed
+                : null;
+    }
+
+    private bool? GetQueryBool(string name)
+    {
+        return TryGetQueryValue(Request.Query, name, out var value)
+            && bool.TryParse(value, out var parsed)
+                ? parsed
+                : null;
+    }
+
+    private T? GetQueryEnum<T>(string name)
+        where T : struct
+    {
+        return TryGetQueryValue(Request.Query, name, out var value)
+            && Enum.TryParse<T>(value, true, out var parsed)
+                ? parsed
+                : null;
+    }
+
+    private static bool TryGetQueryValue(IQueryCollection query, string name, out string? value)
+    {
+        if (query.TryGetValue(name, out var values) && TryGetFirstQueryValue(values, out value))
+        {
+            return true;
+        }
+
+        foreach (var parameter in query)
+        {
+            if (string.Equals(parameter.Key, name, StringComparison.OrdinalIgnoreCase)
+                && TryGetFirstQueryValue(parameter.Value, out value))
+            {
+                return true;
+            }
+        }
+
+        value = null;
+        return false;
+    }
+
+    private static bool TryGetFirstQueryValue(StringValues values, out string? value)
+    {
+        value = values.FirstOrDefault();
+        return !string.IsNullOrWhiteSpace(value);
+    }
+
+    private sealed class PreparedVideoDownloadManifest
+    {
+        public string ArtifactId { get; set; } = null!;
+
+        public Guid ItemId { get; set; }
+
+        public Guid UserId { get; set; }
+
+        public string Status { get; set; } = null!;
+
+        public string OutputPath { get; set; } = null!;
+
+        public string ContentType { get; set; } = "application/octet-stream";
+
+        public long? Length { get; set; }
+
+        public string? Error { get; set; }
+
+        public DateTime CreatedAtUtc { get; set; }
+
+        public DateTime LastAccessUtc { get; set; }
+
+        public DateTime ExpiresAtUtc { get; set; }
+
+        public string StatusUrl { get; set; } = null!;
+
+        public string DownloadUrl { get; set; } = null!;
     }
 }
